@@ -94,7 +94,10 @@ def test_tags_are_scoped_to_category_and_counts_are_distinct(merchant_client):
     assert {t['tag_id']: t['merchant_count'] for t in data['items']} == {'quiet': 2, 'sea': 1}
     assert merchant_client.get('/api/merchant-tags', params={'category_id': 'wellness'}).json()['total'] == 0
     all_tags = merchant_client.get('/api/merchant-tags').json()['items']
-    assert {t['tag_id'] for t in all_tags} == {'quiet', 'sea', 'unused'}
+    assert {t['tag_id']: t['merchant_count'] for t in all_tags} == {
+        'quiet': 2, 'sea': 1, 'unused': 0,
+        'michelin_3_star': 0, 'michelin_2_star': 0, 'michelin_1_star': 0, 'michelin_selected': 0,
+    }
 
 
 def test_parent_category_and_all_tag_filters_are_combined(merchant_client):

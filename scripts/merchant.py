@@ -109,6 +109,10 @@ DEFAULT_TAGS = (
     ("advance_booking", "预约", "需提前预约"), ("walk_in", "预约", "免预约"),
     ("long_queue", "预约", "排队较久"), ("limited_seats", "预约", "位置紧张"),
     ("michelin", "特色", "米其林"), ("bib_gourmand", "特色", "必比登"),
+    ("michelin_3_star", "特色", "米其林三星", "米其林指南三星餐厅"),
+    ("michelin_2_star", "特色", "米其林二星", "米其林指南二星餐厅"),
+    ("michelin_1_star", "特色", "米其林一星", "米其林指南一星餐厅"),
+    ("michelin_selected", "特色", "米其林入选", "米其林指南入选餐厅"),
     ("award_winning", "特色", "获奖餐厅"), ("signature_dish", "特色", "招牌菜"),
     ("seasonal", "特色", "季节限定"), ("local_specialty", "特色", "本地特色"),
     ("creative_cuisine", "特色", "创意菜式"), ("heritage_store", "特色", "传统老店"),
@@ -443,13 +447,13 @@ def seed_taxonomy(conn: Connection) -> dict[str, int]:
                 ON CONFLICT(category_id) DO NOTHING""",
             (category_id, parent_id, name, description, sort_order),
         )
-    for tag_id, group_name, name in DEFAULT_TAGS:
+    for tag_id, group_name, name, *description in DEFAULT_TAGS:
         conn.execute(
             """INSERT INTO merchant_tags
-                (tag_id, group_name, name, status, taxonomy_version)
-                VALUES (%s, %s, %s, 'active', 'v1')
+                (tag_id, group_name, name, description, status, taxonomy_version)
+                VALUES (%s, %s, %s, %s, 'active', 'v1')
                 ON CONFLICT(tag_id) DO NOTHING""",
-            (tag_id, group_name, name),
+            (tag_id, group_name, name, description[0] if description else ""),
         )
     conn.commit()
     return {"categories": len(DEFAULT_CATEGORIES), "tags": len(DEFAULT_TAGS)}

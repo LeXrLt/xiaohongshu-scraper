@@ -122,6 +122,41 @@ CREATE TABLE IF NOT EXISTS merchant_tags (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+INSERT INTO merchant_tags (tag_id, group_name, name, description) VALUES
+    ('michelin_3_star', '特色', '米其林三星', '米其林指南三星餐厅'),
+    ('michelin_2_star', '特色', '米其林二星', '米其林指南二星餐厅'),
+    ('michelin_1_star', '特色', '米其林一星', '米其林指南一星餐厅'),
+    ('michelin_selected', '特色', '米其林入选', '米其林指南入选餐厅')
+ON CONFLICT (tag_id) DO NOTHING;
+
+CREATE TABLE IF NOT EXISTS michelin_restaurants (
+    restaurant_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL DEFAULT '',
+    address TEXT NOT NULL DEFAULT '',
+    location TEXT NOT NULL DEFAULT '',
+    city TEXT NOT NULL DEFAULT '',
+    country TEXT NOT NULL DEFAULT '',
+    price TEXT NOT NULL DEFAULT '',
+    cuisine JSONB NOT NULL DEFAULT '[]'::jsonb,
+    longitude REAL,
+    latitude REAL,
+    phone_number TEXT NOT NULL DEFAULT '',
+    url TEXT NOT NULL DEFAULT '',
+    website_url TEXT NOT NULL DEFAULT '',
+    award TEXT NOT NULL DEFAULT '',
+    green_star INTEGER NOT NULL DEFAULT 0,
+    facilities_services TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
+    source_hash TEXT NOT NULL DEFAULT '',
+    raw_data JSONB NOT NULL DEFAULT '{}'::jsonb,
+    first_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_michelin_restaurants_city ON michelin_restaurants(city);
+CREATE INDEX IF NOT EXISTS idx_michelin_restaurants_award ON michelin_restaurants(award);
+
 CREATE TABLE IF NOT EXISTS merchants (
     merchant_id TEXT PRIMARY KEY,
     canonical_name TEXT NOT NULL,

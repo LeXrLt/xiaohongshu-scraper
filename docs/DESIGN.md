@@ -174,3 +174,20 @@ LIMIT 30;
 ### 7.2 智能简报与富文本卡片
 - **LLM 语义加工**：收集待推送商户的分类、人均价格、特色标签及原文真实评价，提示词约束模型用生动、亲切的情报助手口吻生成精炼要点。
 - **飞书卡片组装**：通过 Webhook 发送包含颜色主题、多栏排版、直达链接与 Markdown 格式的交互式卡片，推送成功后以数据库事务原子更新 `push_records` 的推送状态与内容摘要快照。
+
+---
+
+## 8. 米其林指南餐厅接入与商户打通设计
+
+### 8.1 权威镜像同步与确定性入库
+- **数据源与定位**：香港（Hong Kong）与新加坡（Singapore）两地的米其林指南餐厅属于官方事实数据，绕过 Web 端 AWS WAF 限制，通过权威开源数据镜像源（CSV）进行定期同步或本地导入。
+- **免 AI 实体提取**：米其林官方评级、店名、经纬度、菜系、价格等级与描述均为高保真事实数据，置信度设为 `1.0`，完全不经过大语言模型抽取与子串验证，0 幻觉且 0 Token 成本。
+
+### 8.2 存储模型与标签打通
+- **事实表 `michelin_restaurants`**：保存完整原始镜像字段（`restaurant_id`、`name`、`address`、`location`、`city`、`price`、`cuisine`、`longitude`、`latitude`、`phone_number`、`url`、`website_url`、`award`、`green_star`、`facilities_services`、`description`、`source_hash` 等）。
+- **统一晋级 `merchants`**：
+  - `merchant_id` 规范格式：`michelin:<city_code>:<slug>`。
+  - 关联分类：`dining.restaurant`。
+  - 关联标签：`michelin`、`bib_gourmand`，以及细分标签 `michelin_3_star`、`michelin_2_star`、`michelin_1_star`、`michelin_selected`。
+- **飞书推送流直接复用**：写入 `merchants` 后自动接入 `push_records` 与 `push_agent.py`，增量商户无需二次开发即可推送至飞书群。
+

@@ -18,3 +18,4 @@
 | [0004](0004-playwright-isolated-browser-profile.md) | Playwright DOM 抓取采用项目独立 Profile | 2026-10-16 | Accepted |
 | [0005](0005-resumable-workflow-and-cursor-idempotency.md) | 细粒度任务游标与全流程幂等断点续跑 | 2026-10-13 | Accepted |
 | [0006](0006-platform-specific-concert-storage.md) | 演唱会数据按票务平台分表并通过统一视图读取 | 2026-11-06 | Accepted |
+| [0007](0007-michelin-guide-integration.md) | 米其林餐厅数据接入与商户体系打通 | 2026-11-18 | Accepted |
