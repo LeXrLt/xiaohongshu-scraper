@@ -14,12 +14,15 @@
   - Ticketmaster 新加坡站部署了 Cloudflare EPS 挑战，连续快速页面导航会触发验证阻断。
   - 调度器在抓取活动详情页之间强制注入 `1.5 - 3.0` 秒随机延迟。
   - 请求头伪造：自动检测并对其 UA 主版本与底层 Playwright Chromium 实例对齐，注入 `en-SG` 语言偏好与 `Asia/Singapore` 时区环境。
-- **HKT Baxia 与 Profile 隔离**：
-  - `scripts/hkticketing.py` 使用 `data/pw_profile_hkticketing` 持久化 Profile，默认不接管宿主机浏览器、不登录、不进入购票流程。
-  - 浏览器入口使用 `https://hkt.hkticketing.com/#/allEvents/index`；该页面通过 `/api/proType/getProjectTypeList?langType=3` 动态解析“演唱會”分类及 `saleProjectCount`，不使用首页推荐数据。
+- **HKT Baxia、双源采集与 Profile 隔离**：
+  - `scripts/hkticketing.py` 使用 `data/pw_profile_hkticketing` 持久化 Profile，默认不接管宿主机浏览器、不登录、不进入购票流程；初始化和获取请求上下文时针对 Baxia 重导航导致的页面执行上下文销毁具备重试机制。
+  - **双源采集机制（防止预热/公告型演唱会漏抓）**：
+    - **Phase 1（正式项目池）**：浏览器入口使用 `https://hkt.hkticketing.com/#/allEvents/index`，通过 `/api/proType/getProjectTypeList?langType=3` 动态解析“演唱會”分类及 `saleProjectCount`，分页拉取 `/api/pro/customizableProjects` 与详情 `/api/pro/project?projectToken=...&reqType=1&langType=3`；分页字段以响应中的 `nextPage/totalPage` 为准，并按过滤前原始条数校验 `totalRow` 与分类总数一致（避免过滤泊车证时误判列表不完整）。
+    - **Phase 2（CMS「重要資訊」公告源）**：针对尚未挂入“全部演出”列表、仅先在首页「重要資訊」发布的演出公告，分页拉取 `/api/cms/queryMultiNewsPagerByTemplateId?templateId=176&langType=3` 及详情 `/api/cms/queryMultiNews?newsId=...&langType=3`，通过**确定性规则**排除取消/延期/退款/泊车/攻略及已归类为非演唱会的项目（对照全部分类项目列表），仅解析包含明确演出地点与未来场次时间的演唱会公告，以 `concert_id = "hkt:news:{news_id}"`、`ticket_status = "coming_soon"`、`ticket_url = ""` 幂等落库。
+    - **跨源去重与晋级收敛**：当公告型演唱会后续正式上架到项目池（`hkt:{project_token}`）时，按规范化标题自动跳过重复公告写入，并将库中已有的同名 `hkt:news:*` 预热记录状态收敛为 `ended`（其未开演场次收敛为 `cancelled`），确保 API/MCP/列表不出现重复条目且不破坏历史推送追踪引用。
   - 列表和详情请求复用页面的 Baxia 上下文，生成 `hecate/epeius` 校验头并携带 CSRF、会话和详情 `project-id`；这些敏感值只在浏览器上下文内使用。
-  - 当前已核实的接口为 `/api/proType/getProjectTypeList?langType=3`、`/api/pro/customizableProjects?page=...&pageSize=...&projectClass=...&projectName=&areaId=&langType=3` 和 `/api/pro/project?projectToken=...&reqType=1&langType=3`；分页字段以响应中的 `nextPage/totalPage` 为准，并校验 `totalRow` 与分类总数一致。
-  - HKT 的 `eventCaption` 按 `Asia/Hong_Kong` 解析为 UTC；`eventVoList.priceVoList.sellOut` 仅用于确定性推导票务状态。
+  - 断点游标扩展为 `{"phase": "projects" | "news", "page": int, "index": int}`，向下兼容旧的 `{"page": int, "index": int}` 游标。
+  - HKT 的 `eventCaption` 与公告演出日期支持中/英文常见日期格式并统一按 `Asia/Hong_Kong` 解析为 UTC；`eventVoList.priceVoList.sellOut` 仅用于确定性推导票务状态。
 
 ---
 

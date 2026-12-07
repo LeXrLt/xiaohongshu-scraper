@@ -80,7 +80,7 @@ flowchart TD
 - **小红书采集**：由 `scripts/xhs_fetcher.py` 驱动。请求发送前通过本地子进程调用 `assets/xhs_a1.js` 和 `assets/xhs_xray.js`，根据请求路径与载荷动态计算 `x-s`、`x-t` 等防篡改签名。
 - **DOM 搜索模式**：Playwright 以独立上下文加载 `data/pw_profile_*`，模拟真实人类浏览，规避风控，抓取后将笔记元数据与搜索缓存写入数据库。
 - **Ticketmaster 采集**：针对新加坡站通过定制请求头与新加坡语言/时区设置，由 Playwright 自动化完成 Cloudflare/EPS 反爬挑战，直接解析详情页内嵌的 `calendarEvents` 结构化 JSON。
-- **HKT 采集**：`scripts/hkticketing.py` 使用独立 Playwright Profile 完成 Baxia 校验，通过公开 JSON 接口解析“演唱會”分类、项目详情、场次和票档；数据写入 `hkticketing_*` 分表。
+- **HKT 采集**：`scripts/hkticketing.py` 使用独立 Playwright Profile 完成 Baxia 校验，采用双源公开 JSON 采集策略——先抓取“演唱會”分类正式项目池（`/api/pro/customizableProjects` + `/api/pro/project`），再增量扫描首页「重要資訊」CMS 公告源（`/api/cms/queryMultiNewsPagerByTemplateId` + `/api/cms/queryMultiNews`）以捕获尚未上架正式列表的预热演唱会，并按规范化标题自动去重与收敛；数据统一写入 `hkticketing_*` 分表。
 - **统一读取层**：`concerts_unified` 与 `concert_occurrences_unified` 通过 `UNION ALL` 汇总各平台数据，API、MCP 和推送只读取统一视图，平台适配器分别写入来源表。
 
 ### 3.2 多模态与 AI 解析子系统 (Enrichment Subsystem)

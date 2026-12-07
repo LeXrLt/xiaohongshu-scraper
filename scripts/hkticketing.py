@@ -26,7 +26,8 @@ import re
 import shutil
 import sys
 import time
-from collections.abc import Sequence
+import unicodedata
+from collections.abc import Collection, Sequence
 from datetime import datetime, timezone
 from html import unescape
 from pathlib import Path
@@ -54,9 +55,11 @@ SITE_ALL_EVENTS_URL = f"{SITE_BASE_URL}/#/allEvents/index"
 # 保留首页常量供已有调用方兼容；抓取入口使用全量演出页。
 SITE_HOME_URL = f"{SITE_BASE_URL}/hant/#/home"
 SITE_DETAIL_URL = f"{SITE_BASE_URL}/hant/#/allEvents/detail?projectId={{project_token}}"
+SITE_NEWS_DETAIL_URL = f"{SITE_BASE_URL}/hant/#/news/detail/0/{{news_id}}"
 TICKET_URL = f"{SITE_BASE_URL}/hant/#/allEvents/detail/selectTicket?activityId={{project_token}}"
 API_BASE_URL = os.getenv("HKTICKETING_API_BASE_URL", "https://rest-sig.imaitix.com").rstrip("/")
 LANG_TYPE = "3"
+NEWS_TEMPLATE_ID = "176"
 CONCERT_CATEGORY_NAME = "演唱會"
 CONCERT_CATEGORY_NAMES = {"演唱會", "演唱会"}
 SOURCE = "hkt.hkticketing.com"
@@ -87,6 +90,17 @@ _COEUS_SPECIAL_PATHS = (
 
 def _collapse(value: Any) -> str:
     return re.sub(r"\s+", " ", str(value or "")).strip()
+
+
+def _normalize_title(value: Any) -> str:
+    title = unicodedata.normalize("NFKC", _collapse(value)).casefold()
+    return "".join(c for c in title if not c.isspace() and not unicodedata.category(c).startswith("P"))
+
+
+def _utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=HONG_KONG_TZ)
+    return value.astimezone(timezone.utc)
 
 
 def _html_text(value: Any) -> str:
@@ -123,20 +137,30 @@ def _parse_timestamp(value: Any) -> datetime | None:
         return None
 
 
-def _parse_chinese_datetime(value: Any) -> datetime | None:
-    """解析 HKT 的 ``2026年11月21日 (星期六) 下午5時`` 展示日期。"""
+_TIME_RANGE_SEPARATOR = re.compile(r"至|\s+to\s+|\s+-\s+|[–—]", re.IGNORECASE)
+_DISPLAY_CLOCK = re.compile(
+    r"(?P<period>上午|下午|中午|晚上|凌晨)?\s*(?P<hour>\d{1,2})"
+    r"(?:\s*[時时](?:\s*(?:(?P<cn_minute>\d{1,2})\s*分?|正))?"
+    r"|:\s*(?P<minute>\d{1,2})|(?=\s*(?:AM|PM)))"
+    r"(?:\s*(?P<meridiem>AM|PM))?",
+    re.IGNORECASE,
+)
+
+
+def _parse_chinese_datetime(value: Any, *, require_time: bool = False) -> datetime | None:
+    """解析 HKT 中英文演出时间，未标注时区时使用香港时间。"""
     timestamp = _parse_timestamp(value)
     if timestamp is not None:
         return timestamp
     if value is None:
         return None
-    text = _collapse(value).replace("／", "/")
-    iso_text = text.replace("Z", "+00:00")
+    text = _TIME_RANGE_SEPARATOR.split(unicodedata.normalize("NFKC", _collapse(value)), maxsplit=1)[0]
+    text = re.sub(r"\s*\((?:星期.|[a-z]{3,9})\)\s*", " ", text, flags=re.IGNORECASE).strip()
     try:
-        parsed = datetime.fromisoformat(iso_text)
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=HONG_KONG_TZ)
-        return parsed.astimezone(timezone.utc)
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if require_time and len(text) <= 10:
+            return None
+        return _utc(parsed)
     except ValueError:
         pass
 
@@ -146,24 +170,38 @@ def _parse_chinese_datetime(value: Any) -> datetime | None:
         text,
     )
     if not date_match:
+        clock = "%H:%M"
+        if text.upper().endswith(("AM", "PM")):
+            text = re.sub(r"(?<=\d)([AP]M)$", r" \1", text, flags=re.IGNORECASE)
+            clock = "%I:%M %p" if ":" in text else "%I %p"
+        for date in ("%d %b %Y", "%d %B %Y", "%b %d, %Y", "%B %d, %Y"):
+            try:
+                return _utc(datetime.strptime(text, f"{date} {clock}"))
+            except ValueError:
+                continue
         return None
     year = int(date_match.group("year"))
     month = int(date_match.group("month"))
     day = int(date_match.group("day"))
-    time_match = re.search(
-        r"(?P<period>上午|下午|中午|晚上|凌晨)?\s*(?P<hour>\d{1,2})"
-        r"(?:\s*(?:時|时|:|：)\s*(?P<minute>\d{1,2}))?\s*(?:分)?",
-        text[date_match.end():],
-    )
+    clock = text[date_match.end():].strip()
+    if require_time:
+        # CMS 的日期栏目有时写着“演出时间待定”，不能补成午夜场次。
+        time_match = _DISPLAY_CLOCK.fullmatch(clock)
+        if date_match.start() != 0 or not time_match:
+            return None
+    else:
+        time_match = _DISPLAY_CLOCK.search(clock)
     hour = 0
     minute = 0
     if time_match:
         hour = int(time_match.group("hour"))
-        minute = int(time_match.group("minute") or 0)
-        period = time_match.group("period") or ""
-        if period in {"下午", "晚上"} and hour < 12:
+        minute = int(time_match.group("minute") or time_match.group("cn_minute") or 0)
+        period = (time_match.group("period") or time_match.group("meridiem") or "").upper()
+        if period and hour > 12:
+            return None
+        if period in {"下午", "晚上", "PM"} and hour < 12:
             hour += 12
-        elif period in {"上午", "凌晨"} and hour == 12:
+        elif period in {"上午", "凌晨", "AM"} and hour == 12:
             hour = 0
         elif period == "中午" and hour == 0:
             hour = 12
@@ -198,10 +236,10 @@ def _occurrence_id(concert_id: str, source_event_id: str) -> str:
 def _promoter(project_detail: str) -> str:
     text = _html_text(project_detail)
     for line in text.splitlines():
-        match = re.match(r"^\s*(?:主辦|主办)\s*[:：]\s*(.+?)\s*$", line)
+        match = re.match(r"^\s*(?:主辦|主办)\s*[:：﹕]\s*(.+?)\s*$", line)
         if match:
             return _collapse(match.group(1))
-    match = re.search(r"(?:主辦|主办)\s*[:：]\s*([^\n]+)", text)
+    match = re.search(r"(?:主辦|主办)\s*[:：﹕]\s*([^\n]+)", text)
     return _collapse(match.group(1)) if match else ""
 
 
@@ -365,15 +403,16 @@ def _validate_project_page(
         raise RuntimeError(
             f"HKT 项目列表分页字段不一致：第 {page} 页未声明下一页，但 totalPage={total_page}"
         )
+    raw_count = len(metadata.get("dataList", projects))
     if (
         page == 1
         and not next_page
         and expected_total is not None
-        and expected_total != len(projects)
+        and expected_total != raw_count
     ):
         raise RuntimeError(
             "HKT 演唱會列表首屏数据不完整："
-            f"分类声明 {expected_total} 场，首屏仅解析到 {len(projects)} 场"
+            f"分类声明 {expected_total} 场，首屏返回 {raw_count} 条"
         )
 
 
@@ -385,10 +424,7 @@ def parse_project_detail(
     token = _collapse(project.get("projectToken"))
     if not token:
         raise ValueError("HKT 项目详情缺少 projectToken")
-    now_value = now or datetime.now(timezone.utc)
-    if now_value.tzinfo is None:
-        now_value = now_value.replace(tzinfo=HONG_KONG_TZ)
-    now_utc = now_value.astimezone(timezone.utc)
+    now_utc = _utc(now or datetime.now(timezone.utc))
 
     event_url = SITE_DETAIL_URL.format(project_token=token)
     ticket_url = TICKET_URL.format(project_token=token)
@@ -448,6 +484,141 @@ def parse_project_detail(
     )
 
 
+def parse_news_list(payload: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    data = payload.get("data")
+    if not isinstance(data, dict) or not isinstance(data.get("dataList"), list):
+        raise ValueError("HKT 公告列表响应缺少 data.dataList 数组")
+    return [row for row in data["dataList"] if isinstance(row, dict) and row.get("newsId")], data
+
+
+_NOTICE_KEYWORDS = (
+    "取消", "退票", "退款", "延期", "補場", "补场", "特別公告", "特别公告",
+    "cancellation", "refund", "postponed", "rescheduled",
+)
+_NON_CONCERT_KEYWORDS = (
+    "泊車", "泊车", "停車場", "停车场", "取票機", "取票机", "等候區", "等候区",
+    "購票指南", "购票指南", "攻略", "指南", "parking", "kiosk", "waiting room", "guide",
+    "馬術", "马术", "寵物", "宠物", "籃球", "篮球", "乒乓球", "馬拉松", "马拉松",
+    "市集", "工作坊", "增運班", "horse show", "pet fest", "basketball", "workshop",
+)
+
+
+def is_concert_news(news: dict[str, Any], *, excluded_titles: Collection[str] = ()) -> bool:
+    """按公告标题与开头排除非演出内容，具体场地、未来场次由详情解析校验。"""
+    title = _collapse(news.get("newsTitle") or news.get("shareTitle")).casefold()
+    normalized = _normalize_title(title)
+    if not normalized or any(keyword in title for keyword in _NON_CONCERT_KEYWORDS):
+        return False
+    if normalized in excluded_titles or any(_normalize_title(other) == normalized for other in excluded_titles):
+        return False
+    opening = _html_text(news.get("newsContent")).casefold().splitlines()[:3]
+    return not any(keyword in line for line in (title, *opening) for keyword in _NOTICE_KEYWORDS)
+
+
+_NEWS_HEADING = re.compile(
+    r"^(?:(?P<dates>(?:節目|节目)?演出日期(?:及時間|及时间)?|Date\s*&\s*Time|Show Dates?)"
+    r"|(?P<venue>(?:(?:節目|节目)?演出)?地[點点]|Venue)"
+    r"|(?P<sale>(?:公開發售|公开发售)(?:日期)?|Public Sale(?: Date)?)"
+    r"|(?P<other>票價|票价|節目介紹|节目介绍|節目簡介|节目简介|購票須知|购票须知|取票方式"
+    r"|入場安排|入场安排|座位圖|座位图|主辦|主办|Ticket Prices?))"
+    r"(?:\s*[:：﹕]\s*|\s+|$)",
+    re.IGNORECASE,
+)
+
+
+def _news_sections(description: str) -> dict[str, list[str]]:
+    sections: dict[str, list[str]] = {"dates": [], "venue": [], "sale": []}
+    section = None
+    for line in description.splitlines():
+        heading = _NEWS_HEADING.match(line)
+        if heading:
+            section = heading.lastgroup
+            line = line[heading.end():].strip()
+        elif re.match(r"^[^\d:：﹕]{1,40}[:：﹕]", line):
+            # 其余有标题的栏目（如其他发售安排）同样结束上一段。
+            section = None
+        if section in sections and line:
+            sections[section].append(line)
+    return sections
+
+
+def _news_occurrences(
+    lines: list[str], news_id: str, venue: str, sale_date: str, now_utc: datetime,
+) -> tuple[dict[str, Any], ...]:
+    occurrences = {}
+    for line in lines:
+        parts = _TIME_RANGE_SEPARATOR.split(line, maxsplit=1)
+        start_at = _parse_chinese_datetime(parts[0], require_time=True)
+        if start_at is None or start_at <= now_utc:
+            continue
+        source_event_id = f"news:{news_id}:{start_at:%Y%m%dT%H%MZ}"
+        if source_event_id in occurrences:
+            continue
+        end_at = None
+        if len(parts) == 2 and parts[1].strip():
+            end_text = parts[1].strip()
+            end_at = _parse_chinese_datetime(end_text, require_time=True)
+            if end_at is None:
+                local_date = start_at.astimezone(HONG_KONG_TZ).date()
+                end_at = _parse_chinese_datetime(f"{local_date} {end_text}", require_time=True)
+            if end_at is not None and end_at <= start_at:
+                end_at = None
+        occurrences[source_event_id] = {
+            "occurrence_id": _occurrence_id(f"hkt:news:{news_id}", source_event_id),
+            "source_event_id": source_event_id,
+            "start_at": start_at,
+            "end_at": end_at,
+            "display_date": line,
+            "venue_name": venue,
+            "ticket_url": "",
+            "ticket_status": "coming_soon",
+            "status": "upcoming",
+            "raw_data": {"news_id": news_id, "display_date": line, "public_sale_date": sale_date},
+        }
+    return tuple(occurrences.values())
+
+
+def parse_news_detail(
+    news: dict[str, Any], *, now: datetime | None = None, excluded_titles: Collection[str] = (),
+) -> ConcertDetail | None:
+    news_id = _collapse(news.get("newsId"))
+    if not news_id or not is_concert_news(news, excluded_titles=excluded_titles):
+        return None
+    content = news.get("newsContent")
+    description = _html_text(content)
+    sections = _news_sections(description)
+    if not sections["venue"]:
+        return None
+    venue = sections["venue"][0]
+    sale_date = sections["sale"][0] if sections["sale"] else ""
+    now_utc = _utc(now or datetime.now(timezone.utc))
+    occurrences = _news_occurrences(sections["dates"], news_id, venue, sale_date, now_utc)
+    if not occurrences:
+        return None
+
+    title = _collapse(news.get("newsTitle") or news.get("shareTitle"))
+    event_url = SITE_NEWS_DETAIL_URL.format(news_id=news_id)
+    image = _collapse(news.get("imgUrl"))
+    raw_data = {"news": news, "source_url": event_url, "source_kind": "cms_news", "public_sale_date": sale_date}
+    return ConcertDetail(
+        concert_id=f"hkt:news:{news_id}",
+        title=title,
+        artist_name="",
+        artist_id="",
+        promoter=_promoter(content),
+        category_name="Concerts",
+        venue_name=venue,
+        city="澳門" if re.search(r"澳門|澳门|macau|macao", f"{title} {venue}", re.IGNORECASE) else "Hong Kong",
+        country="HK",
+        event_url=event_url,
+        image_url=urljoin(SITE_BASE_URL, image) if image else "",
+        description=description,
+        occurrences=occurrences,
+        source_hash=_json_hash(_stable_for_hash(raw_data)),
+        raw_data=raw_data,
+    )
+
+
 class HkticketingBrowser:
     """使用项目独立的持久化 Chromium Profile 读取 HKT 公开接口。"""
 
@@ -467,6 +638,7 @@ class HkticketingBrowser:
         self._pw = None
         self._context = None
         self.page = None
+        self._user_agent = ""
         self._time_diff_ms = 0.0
         self._xsrf_token = ""
         self._xsrf_expires_at = 0.0
@@ -496,6 +668,7 @@ class HkticketingBrowser:
         if os.name != "nt":
             kwargs["args"] = ["--no-sandbox", "--disable-dev-shm-usage"]
         self._context = self._pw.chromium.launch_persistent_context(**kwargs)
+        self._user_agent = ""
         self.page = self._context.pages[0] if self._context.pages else self._context.new_page()
         self.page.set_default_timeout(self.timeout_ms)
         try:
@@ -503,8 +676,12 @@ class HkticketingBrowser:
         except Exception:
             # Baxia 通过重导航完成验证；请求阶段会再次检查响应并重试。
             pass
-        self.page.wait_for_timeout(3_000)
-        self._refresh_request_context()
+        try:
+            self.page.wait_for_timeout(3_000)
+            self._refresh_request_context()
+        except BaseException:
+            self.__exit__(*sys.exc_info())
+            raise
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
@@ -516,6 +693,15 @@ class HkticketingBrowser:
     def _base_headers(self) -> dict[str, str]:
         if self.page is None:
             raise RuntimeError("浏览器尚未启动")
+        if not self._user_agent:
+            for attempt in range(3):
+                try:
+                    self._user_agent = self.page.evaluate("navigator.userAgent")
+                    break
+                except Exception as exc:
+                    if attempt == 2 or "execution context was destroyed" not in str(exc).casefold():
+                        raise
+                    self.page.wait_for_timeout(1_500)
         referer = self.page.url.split("#", 1)[0]
         if not referer.startswith(SITE_BASE_URL):
             referer = f"{SITE_BASE_URL}/hant/"
@@ -523,7 +709,7 @@ class HkticketingBrowser:
             "Accept": "application/json, text/plain, */*",
             "Origin": SITE_BASE_URL,
             "Referer": referer,
-            "User-Agent": self.page.evaluate("navigator.userAgent"),
+            "User-Agent": self._user_agent,
         }
 
     def _refresh_request_context(self) -> None:
@@ -650,9 +836,12 @@ class HkticketingBrowser:
     def fetch_categories(self) -> dict[str, Any]:
         return self._request("/api/proType/getProjectTypeList", {"langType": LANG_TYPE})
 
-    def fetch_projects(self, *, page: int, page_size: int, category_id: str) -> dict[str, Any]:
+    def _wait_for_request(self) -> None:
         if self.request_delay_ms[1] > 0:
             self.page.wait_for_timeout(random.randint(*self.request_delay_ms))
+
+    def fetch_projects(self, *, page: int, page_size: int, category_id: str) -> dict[str, Any]:
+        self._wait_for_request()
         return self._request(
             "/api/pro/customizableProjects",
             {
@@ -669,8 +858,7 @@ class HkticketingBrowser:
         )
 
     def fetch_project(self, project_token: str) -> dict[str, Any]:
-        if self.request_delay_ms[1] > 0:
-            self.page.wait_for_timeout(random.randint(*self.request_delay_ms))
+        self._wait_for_request()
         payload = self._request(
             "/api/pro/project",
             {"projectToken": project_token, "reqType": 1, "langType": LANG_TYPE},
@@ -680,26 +868,48 @@ class HkticketingBrowser:
             raise ValueError(f"HKT 项目详情缺少 data 对象: {project_token}")
         return data
 
+    def fetch_news_list(self, *, page: int, template_id: str = NEWS_TEMPLATE_ID) -> dict[str, Any]:
+        self._wait_for_request()
+        return self._request(
+            "/api/cms/queryMultiNewsPagerByTemplateId",
+            {"page": page, "templateId": template_id, "langType": LANG_TYPE},
+        )
 
-def _cursor_value(value: Any) -> dict[str, int]:
-    if not value:
-        return {"page": 1, "index": 0}
+    def fetch_news_detail(self, news_id: str) -> dict[str, Any]:
+        self._wait_for_request()
+        payload = self._request("/api/cms/queryMultiNews", {"newsId": news_id, "langType": LANG_TYPE})
+        data = payload.get("data")
+        if not isinstance(data, dict):
+            raise ValueError(f"HKT 公告详情缺少 data 对象: {news_id}")
+        return data
+
+
+def _cursor_value(value: Any) -> dict[str, Any]:
+    default = {"phase": "projects", "page": 1, "index": 0}
     try:
-        parsed = json.loads(str(value))
-    except (TypeError, json.JSONDecodeError):
-        return {"page": 1, "index": 0}
-    return {
-        "page": max(1, int(parsed.get("page") or 1)),
-        "index": max(0, int(parsed.get("index") or 0)),
-    } if isinstance(parsed, dict) else {"page": 1, "index": 0}
+        parsed = json.loads(value or "{}")
+        if not isinstance(parsed, dict):
+            return default
+        cursor = {
+            "phase": "news" if parsed.get("phase") == "news" else "projects",
+            "page": max(1, int(parsed.get("page") or 1)),
+            "index": max(0, int(parsed.get("index") or 0)),
+        }
+        if isinstance(parsed.get("project_titles"), list):
+            cursor["project_titles"] = parsed["project_titles"]
+        return cursor
+    except (TypeError, ValueError):
+        return default
 
 
-def _save_state(conn: Connection, *, page: int, index: int, status: str, error: str = "") -> None:
-    cursor = "" if status == "completed" else json.dumps(
-        {"page": max(1, int(page)), "index": max(0, int(index))},
-        ensure_ascii=False,
-        separators=(",", ":"),
-    )
+def _save_state(
+    conn: Connection, *, phase: str = "projects", page: int, index: int,
+    status: str, error: str = "", project_titles: set[str] | None = None,
+) -> None:
+    position: dict[str, Any] = {"phase": phase, "page": page, "index": index}
+    if project_titles:
+        position["project_titles"] = sorted(project_titles)
+    cursor = "" if status == "completed" else json.dumps(position, ensure_ascii=False, separators=(",", ":"))
     xhs_storage.update_crawl_state(conn, TASK_ID, TASK_TYPE, TARGET_ID, cursor, status, error)
 
 
@@ -711,14 +921,90 @@ def mark_started_occurrences(conn: Connection) -> int:
     )
 
 
+def reconcile_superseded_news_concerts(conn: Connection, title: str) -> None:
+    """在调用方事务内撤下同名公告及其仍待演出的场次。"""
+    normalized = _normalize_title(title)
+    if not normalized:
+        return
+    rows = conn.execute(
+        """SELECT concert_id, title FROM hkticketing_concerts
+           WHERE status='active' AND concert_id LIKE 'hkt:news:%' FOR UPDATE"""
+    ).fetchall()
+    ids = [row["concert_id"] for row in rows if _normalize_title(row["title"]) == normalized]
+    if ids:
+        conn.execute(
+            """UPDATE hkticketing_concerts SET status='ended', updated_at=CURRENT_TIMESTAMP
+               WHERE concert_id = ANY(%s)""", (ids,),
+        )
+        conn.execute(
+            """UPDATE hkticketing_concert_occurrences SET status='cancelled', updated_at=CURRENT_TIMESTAMP
+               WHERE concert_id = ANY(%s) AND status='upcoming'""", (ids,),
+        )
+
+
 def upsert_concert(conn: Connection, detail: ConcertDetail) -> tuple[int, int]:
-    return _upsert_concert(
-        conn,
-        detail,
-        concerts_table=CONCERTS_TABLE,
-        occurrences_table=OCCURRENCES_TABLE,
-        source=SOURCE,
-    )
+    if not detail.occurrences:
+        return 0, 0
+    autocommit = conn.autocommit
+    if autocommit:
+        conn.autocommit = False
+    try:
+        if not detail.concert_id.startswith("hkt:news:"):
+            reconcile_superseded_news_concerts(conn, detail.title)
+        # 共用存储函数提交当前事务，公告状态和正式项目在同一次提交中生效。
+        return _upsert_concert(
+            conn, detail, concerts_table=CONCERTS_TABLE, occurrences_table=OCCURRENCES_TABLE, source=SOURCE,
+        )
+    except BaseException:
+        conn.rollback()
+        raise
+    finally:
+        if autocommit:
+            conn.autocommit = True
+
+
+def _news_exclusions(conn: Connection, client: HkticketingBrowser) -> set[str]:
+    rows = conn.execute(
+        """SELECT title FROM hkticketing_concerts
+           WHERE status='active' AND concert_id NOT LIKE 'hkt:news:%'"""
+    ).fetchall()
+    titles = {_normalize_title(row["title"]) for row in rows}
+    try:
+        payload = client.fetch_projects(page=1, page_size=100, category_id="")
+        _, metadata = parse_project_list(payload)
+        # 全分类列表中的演唱会和非演唱会都已由正式项目池覆盖。
+        titles.update(
+            _normalize_title(row.get("projectName") or row.get("aliasName"))
+            for row in metadata["dataList"] if isinstance(row, dict) and row.get("projectToken")
+        )
+    except Exception as exc:
+        print(f"[WARN] HKT 全分类项目列表不可用: {exc}", file=sys.stderr)
+    return titles
+
+
+def _save_project(
+    conn: Connection, client: HkticketingBrowser, item: dict[str, Any],
+    now: datetime | None, project_titles: set[str],
+) -> tuple[int, int]:
+    detail = parse_project_detail(client.fetch_project(_collapse(item["projectToken"])), now=now)
+    project_titles.add(_normalize_title(detail.title))
+    return upsert_concert(conn, detail)
+
+
+def _save_news(
+    conn: Connection, client: HkticketingBrowser, item: dict[str, Any],
+    now: datetime | None, excluded_titles: set[str],
+) -> tuple[int, int]:
+    if (item.get("newsTitle") or item.get("shareTitle")) and not is_concert_news(
+        item, excluded_titles=excluded_titles,
+    ):
+        return 0, 0
+    news_id = _collapse(item["newsId"])
+    news = {"newsId": item["newsId"], **client.fetch_news_detail(news_id)}
+    if _collapse(news["newsId"]) != news_id:
+        raise ValueError(f"HKT 公告列表与详情的 newsId 不一致: {news_id}")
+    detail = parse_news_detail(news, now=now, excluded_titles=excluded_titles)
+    return upsert_concert(conn, detail) if detail else (0, 0)
 
 
 def crawl(
@@ -730,7 +1016,7 @@ def crawl(
     restart: bool = False,
     now: datetime | None = None,
 ) -> dict[str, int | str]:
-    """抓取 HKT 演唱会列表和详情，按项目保存可恢复断点。"""
+    """按项目、公告顺序发现演出，两阶段共享本次页数预算。"""
     if max_pages < 1:
         raise ValueError("max_pages 必须是正整数")
     if page_size < 1 or page_size > 100:
@@ -738,75 +1024,89 @@ def crawl(
     conn.execute("SELECT pg_advisory_lock(hashtextextended(%s, 0))", (TASK_ID,))
     try:
         mark_started_occurrences(conn)
-        if restart:
-            _save_state(conn, page=1, index=0, status="running")
-            state = None
-        else:
-            state = xhs_storage.get_crawl_state(conn, TASK_ID)
-            if state and state["status"] == "completed":
-                state = None
-        cursor = _cursor_value(state["cursor"] if state else "")
-        page = cursor["page"]
-        index = cursor["index"]
-        category_payload = client.fetch_categories()
-        category_id = resolve_concert_category(category_payload)
-        expected_total = _category_project_count(category_payload, category_id)
-        pages = events_found = events_saved = occurrences_saved = 0
+        state = None if restart else xhs_storage.get_crawl_state(conn, TASK_ID)
+        cursor = _cursor_value(state["cursor"] if state and state["status"] != "completed" else "")
+        phase, page, index = cursor["phase"], cursor["page"], cursor["index"]
+        # 保留本轮发现的标题，以便公告阶段跨进程恢复时也能排除别名和没有未来场次的项目。
+        project_titles = set(cursor.get("project_titles", []))
+
+        def checkpoint(status: str, error: str = "") -> None:
+            _save_state(conn, phase=phase, page=page, index=index, status=status,
+                        error=error, project_titles=project_titles)
+
+        pages = events_found = events_saved = occurrences_saved = news_checked = news_saved = 0
         seen_tokens: set[str] = set()
-        while pages < max_pages:
-            payload = client.fetch_projects(page=page, page_size=page_size, category_id=category_id)
-            projects, metadata = parse_project_list(payload)
-            try:
-                _validate_project_page(
-                    projects,
-                    metadata,
-                    expected_total=expected_total,
-                    page=page,
-                )
-            except Exception as exc:
-                _save_state(conn, page=page, index=index, status="failed", error=str(exc)[:1000])
-                raise
-            pages += 1
-            events_found += len(projects)
-            if index > len(projects):
+        excluded_titles = None
+        supports_news = hasattr(client, "fetch_news_list") and hasattr(client, "fetch_news_detail")
+        status = "paused"
+        checkpoint("running")
+        try:
+            if phase == "projects":
+                categories = client.fetch_categories()
+                category_id = resolve_concert_category(categories)
+                expected_total = _category_project_count(categories, category_id)
+            while pages < max_pages:
+                if phase == "projects":
+                    payload = client.fetch_projects(page=page, page_size=page_size, category_id=category_id)
+                    items, metadata = parse_project_list(payload)
+                    _validate_project_page(items, metadata, expected_total=expected_total, page=page)
+                    events_found += len(items)
+                    for item in items:
+                        title = _normalize_title(item.get("projectName") or item.get("aliasName"))
+                        if title:
+                            project_titles.add(title)
+                else:
+                    if not supports_news:
+                        status = "completed"
+                        break
+                    if excluded_titles is None:
+                        excluded_titles = project_titles | _news_exclusions(conn, client)
+                    items, metadata = parse_news_list(client.fetch_news_list(page=page))
+                pages += 1
+                if index > len(items):
+                    index = 0
+                while index < len(items):
+                    item = items[index]
+                    saved = occurrences = 0
+                    if phase == "projects":
+                        token = _collapse(item["projectToken"])
+                        if token and token not in seen_tokens:
+                            saved, occurrences = _save_project(conn, client, item, now, project_titles)
+                            seen_tokens.add(token)
+                    else:
+                        saved, occurrences = _save_news(conn, client, item, now, excluded_titles)
+                        events_found += saved
+                        news_saved += saved
+                        news_checked += 1
+                    events_saved += saved
+                    occurrences_saved += occurrences
+                    index += 1
+                    checkpoint("running")
+
                 index = 0
-            for item_index in range(index, len(projects)):
-                item = projects[item_index]
-                token = _collapse(item.get("projectToken"))
-                if not token or token in seen_tokens:
-                    _save_state(conn, page=page, index=item_index + 1, status="running")
-                    continue
-                seen_tokens.add(token)
-                try:
-                    detail = parse_project_detail(client.fetch_project(token), now=now)
-                    saved_events, saved_occurrences = upsert_concert(conn, detail)
-                except Exception as exc:
-                    _save_state(conn, page=page, index=item_index, status="failed", error=str(exc)[:1000])
-                    raise
-                events_saved += saved_events
-                occurrences_saved += saved_occurrences
-                _save_state(conn, page=page, index=item_index + 1, status="running")
-            index = 0
-            next_page = _as_bool(metadata.get("nextPage"))
-            total_page = int(metadata.get("totalPage") or page)
-            if not next_page or page >= total_page:
-                _save_state(conn, page=1, index=0, status="completed")
-                return {
-                    "pages": pages,
-                    "events_found": events_found,
-                    "events_saved": events_saved,
-                    "occurrences_saved": occurrences_saved,
-                    "status": "completed",
-                }
-            page += 1
-            _save_state(conn, page=page, index=0, status="running")
-        _save_state(conn, page=page, index=0, status="paused")
+                has_next = (_as_bool(metadata["nextPage"]) if "nextPage" in metadata
+                            else page < int(metadata.get("totalPage") or page))
+                if has_next:
+                    page += 1
+                elif phase == "projects" and supports_news:
+                    phase, page = "news", 1
+                else:
+                    status = "completed"
+                    break
+                checkpoint("running")
+        except Exception as exc:
+            conn.rollback()
+            checkpoint("failed", str(exc)[:1000])
+            raise
+        checkpoint(status)
         return {
             "pages": pages,
             "events_found": events_found,
             "events_saved": events_saved,
             "occurrences_saved": occurrences_saved,
-            "status": "paused",
+            "news_checked": news_checked,
+            "news_saved": news_saved,
+            "status": status,
         }
     finally:
         conn.execute("SELECT pg_advisory_unlock(hashtextextended(%s, 0))", (TASK_ID,))
@@ -821,7 +1121,7 @@ def get_upcoming_concerts(conn: Connection, limit: int = 100) -> list[dict[str, 
                   o.ticket_status, o.status
            FROM hkticketing_concerts c
            JOIN hkticketing_concert_occurrences o ON o.concert_id = c.concert_id
-           WHERE o.status='upcoming' AND o.start_at > CURRENT_TIMESTAMP
+           WHERE c.status='active' AND o.status='upcoming' AND o.start_at > CURRENT_TIMESTAMP
            ORDER BY o.start_at ASC, c.title ASC, c.concert_id ASC
            LIMIT %s""",
         (limit,),
