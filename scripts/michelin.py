@@ -1,4 +1,4 @@
-"""Sync Hong Kong and Singapore Michelin mirror facts into the merchant index."""
+"""Sync Hong Kong, Singapore, and Macau Michelin mirror facts into the merchant index."""
 
 from __future__ import annotations
 
@@ -25,7 +25,8 @@ from database import Connection, connect
 
 
 DEFAULT_SOURCE_URL = "https://raw.githubusercontent.com/ngshiheng/michelin-my-maps/main/data/michelin_my_maps.csv"
-CITY_CODES = {"Hong Kong": "HK", "Singapore": "SG"}
+CITY_CODES = {"Hong Kong": "HK", "Singapore": "SG", "Macau": "MO"}
+MACAU_DISTRICTS = {"cotai": "Cotai", "taipa": "Taipa", "coloane": "Coloane", "nape": "NAPE"}
 AWARD_TAGS = {
     "3 Stars": "michelin_3_star", "2 Stars": "michelin_2_star", "1 Star": "michelin_1_star",
     "Bib Gourmand": "bib_gourmand", "Selected Restaurants": "michelin_selected", "Selected": "michelin_selected",
@@ -44,7 +45,8 @@ def normalize_michelin_row(row: dict) -> dict | None:
         return (row.get(key) or "").strip()
 
     location, name = text("Location"), text("Name")
-    city = next((c for c in CITY_CODES if c in location), None)
+    canonical_location = location.replace("Macao", "Macau")
+    city = next((c for c in CITY_CODES if c in canonical_location), None)
     if not city or not name:
         return None
     url = text("Url")
@@ -103,6 +105,12 @@ def _district(address: str, city: str) -> str:
                 r"\b(Road|Street|Lane|Avenue|Building|Centre|Hotel)\b", candidate, re.I
             ):
                 return candidate
+    elif city == "Macau":
+        parts = [part.strip().casefold() for part in address.split(",") if part.strip()]
+        while parts and parts[-1] in {"macau", "macao", "macau sar", "macao sar"}:
+            parts.pop()
+        if parts:
+            return MACAU_DISTRICTS.get(parts[-1], "")
     return ""
 
 
@@ -225,7 +233,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     sync = commands.add_parser("sync")
     sync.add_argument("--source", help="CSV file or HTTP(S) URL (default: curated mirror)")
-    sync.add_argument("--cities", default=",".join(CITY_CODES), help="Comma-separated: Hong Kong,Singapore")
+    city_names = ",".join(CITY_CODES)
+    sync.add_argument("--cities", default=city_names, help=f"Comma-separated: {city_names}")
     sync.add_argument("--dry-run", action="store_true")
     listing = commands.add_parser("list")
     listing.add_argument("--city")
@@ -236,7 +245,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "sync":
         cities = [c.strip() for c in args.cities.split(",")]
         if not set(cities) <= CITY_CODES.keys():
-            parser.error("--cities must be a comma-separated subset of Hong Kong,Singapore")
+            parser.error(f"--cities must be a comma-separated subset of {city_names}")
     readonly = args.command != "sync" or args.dry_run
     with closing(connect(readonly=readonly, initialize=not readonly)) as conn:
         if args.command == "sync":

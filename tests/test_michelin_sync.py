@@ -24,8 +24,11 @@ HK = {
 }
 SG = {**HK, "Name": "Test Bistro", "Location": "Singapore", "Address": "41 Test Road, 089855, Singapore",
       "Url": "", "Cuisine": "Asian", "Price": "$", "Award": "Bib Gourmand", "Longitude": "", "Latitude": ""}
+MO = {**SG, "Name": "Jade Dragon", "Location": "Macao, Macao SAR", "Address": "Test Road, Cotai, Macao, Macao SAR",
+      "Url": "https://guide.michelin.com/en/restaurant/jade-dragon", "Price": "$$$$", "Award": "3 Stars"}
 HK_ID = "michelin:hk:8-half-otto-e-mezzo-bombana"
 SG_ID = "michelin:sg:test-bistro"
+MO_ID = "michelin:mo:jade-dragon"
 
 
 def write_csv(tmp_path: Path, *rows: dict) -> Path:
@@ -55,6 +58,27 @@ def test_normalization_and_identity() -> None:
     assert michelin.normalize_michelin_row(encoded)["restaurant_id"] == "michelin:sg:caf\u00e9"
     fallback = michelin.normalize_michelin_row({**SG, "Name": " Bistro & Bar! "})
     assert fallback["restaurant_id"] == "michelin:sg:bistro-bar"
+
+
+@pytest.mark.parametrize("location", ["Macau, Macau SAR", "Macao, Macao SAR"])
+def test_macau_identity(location: str) -> None:
+    fact = michelin.normalize_michelin_row({**MO, "Location": location})
+    assert (fact["city"], fact["country"], fact["location"]) == ("Macau", "MO", location)
+    assert fact["restaurant_id"] == fact["merchant_id"] == MO_ID
+
+
+@pytest.mark.parametrize(("address", "expected"), [
+    ("Test Road, Cotai, Macau, Macau SAR", "Cotai"),
+    ("Test Road, Taipa, Macau, Macau SAR", "Taipa"),
+    ("Test Road, Coloane, Macau, Macau SAR", "Coloane"),
+    ("Test Road, NAPE, Macau, Macau SAR", "NAPE"),
+    ("Test Road,  nApE , , MACAO, macao sar, ", "NAPE"),
+    ("Cotai, Avenida de Lisboa, Macau, Macau, Macau SAR", ""),
+    ("Rua Um de Fái Chi Kei, Macau, Macau SAR", ""),
+    ("Macau, Macau SAR", ""),
+])
+def test_macau_district(address: str, expected: str) -> None:
+    assert michelin._district(address, "Macau") == expected
 
 
 def test_hash_tracks_exactly_the_normalized_key_fields() -> None:
@@ -184,3 +208,25 @@ def test_sync_cli_uses_readonly_connection_for_preview(
         assert michelin.main(["sync", "--dry-run", "--source", str(source), "--cities", "Hong Kong"]) == 0
     connect.assert_called_once_with(readonly=True, initialize=False)
     assert json.loads(capsys.readouterr().out) == {"total_read": 2, "synced": 1, "updated": 0, "skipped": 1}
+
+
+def test_macau_sync_cli_publishes_only_macau(db_conn: Connection, tmp_path: Path, capsys: pytest.CaptureFixture) -> None:
+    source = write_csv(tmp_path, HK, SG, MO)
+    assert michelin.main(["sync", "--source", str(source), "--cities", "Macau"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"total_read": 3, "synced": 1, "updated": 0, "skipped": 2}
+    assert michelin.stats_michelin(db_conn) == {"total": 1, "by_city": {"Macau": 1}, "by_award": {"3 Stars": 1}}
+    assert [(row["restaurant_id"], row["country"]) for row in michelin.list_michelin(db_conn, city="Macau")] == [
+        (MO_ID, "MO")]
+    merchant = db_conn.execute("SELECT merchant_id, city, district FROM merchants").fetchone()
+    assert tuple(merchant) == (MO_ID, "Macau", "Cotai")
+    assert db_conn.execute("SELECT category_id FROM merchant_category_links WHERE merchant_id=%s", (MO_ID,)
+                           ).fetchone()[0] == "dining.restaurant"
+    assert tags(db_conn, MO_ID) == {"michelin", "michelin_3_star", "premium"}
+
+
+@pytest.mark.parametrize("city", ["Macao", "Tokyo"])
+def test_sync_cli_rejects_noncanonical_city(city: str, capsys: pytest.CaptureFixture) -> None:
+    with pytest.raises(SystemExit) as error:
+        michelin.main(["sync", "--cities", city])
+    assert error.value.code == 2
+    assert "Hong Kong,Singapore,Macau" in capsys.readouterr().err

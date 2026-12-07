@@ -9,7 +9,7 @@
 ## [未发布]
 
 ### 新增 (Added)
-- 新增香港与新加坡米其林指南 CSV 同步、预览、查询和统计；餐厅评级与价格标签直接进入现有商户索引和推送流程。
+- 新增香港、新加坡与澳门米其林指南 CSV 同步、预览、查询和统计；餐厅评级与价格标签直接进入现有商户索引和推送流程。
 - 接入 HKT 香港快達票公开演唱会数据，新增 `scripts/hkticketing.py`，支持分类确认、分页、香港时区场次解析、售罄状态和断点续跑。
 - 新增 `hkticketing_concerts` 与 `hkticketing_concert_occurrences` 分表，并通过 `concerts_unified` / `concert_occurrences_unified` 统一提供 API、MCP 和推送查询。
 - 新增 HKT 解析、幂等写入、跨平台视图和 API 回归测试。

@@ -129,7 +129,7 @@ python scripts/merchant.py dedupe
 python scripts/merchant.py dedupe --backup data/backups/merchant-dedupe-backup.json
 ```
 
-### 香港与新加坡米其林指南同步
+### 香港、新加坡与澳门米其林指南同步
 
 ```bash
 # 只读预览远程 CSV 的变更数；去掉 --dry-run 才会写入
@@ -137,7 +137,7 @@ python scripts/merchant.py dedupe --backup data/backups/merchant-dedupe-backup.j
 ./.venv/bin/python scripts/michelin.py sync
 
 # 也可用本地 CSV，只同步一个城市
-./.venv/bin/python scripts/michelin.py sync --source data/michelin_my_maps.csv --cities "Hong Kong"
+./.venv/bin/python scripts/michelin.py sync --source data/michelin_my_maps.csv --cities Macau
 ./.venv/bin/python scripts/michelin.py list --city Singapore --award "Bib Gourmand" --limit 10
 ./.venv/bin/python scripts/michelin.py stats
 ```
