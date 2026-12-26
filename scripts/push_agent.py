@@ -35,6 +35,7 @@ if str(ROOT) not in sys.path:
 load_dotenv(ROOT / ".env", encoding="utf-8")
 
 from database import Connection, connect
+import concert_push
 import push_records
 
 
@@ -52,6 +53,14 @@ class PushAgentConfig:
     lark_webhook_secret: str
     channel: str
     max_items: int
+    concert_lark_webhook_url: str = ""
+    concert_lark_webhook_secret: str = ""
+
+    def resolve_concert_webhook(self) -> tuple[str, str]:
+        """解析演唱会卡片 Webhook；配置独立地址时不继承商户 Webhook 的签名密钥。"""
+        if self.concert_lark_webhook_url:
+            return self.concert_lark_webhook_url, self.concert_lark_webhook_secret
+        return self.lark_webhook_url, self.lark_webhook_secret
 
     @classmethod
     def from_env(cls) -> "PushAgentConfig":
@@ -82,6 +91,8 @@ class PushAgentConfig:
         retries = integer("PUSH_AGENT_RETRIES", integer("AGENT_RETRIES", 2, minimum=0), minimum=0)
         lark_webhook_url = value("LARK_WEBHOOK_URL", value("AGENT_LARK_WEBHOOK_URL"))
         lark_webhook_secret = value("LARK_WEBHOOK_SECRET", value("AGENT_LARK_WEBHOOK_SECRET"))
+        concert_lark_webhook_url = value("CONCERT_LARK_WEBHOOK_URL")
+        concert_lark_webhook_secret = value("CONCERT_LARK_WEBHOOK_SECRET")
         channel = value("PUSH_AGENT_CHANNEL", "feishu")
         max_items = integer("PUSH_AGENT_MAX_ITEMS", 30)
 
@@ -96,16 +107,17 @@ class PushAgentConfig:
             lark_webhook_secret=lark_webhook_secret,
             channel=channel,
             max_items=max_items,
+            concert_lark_webhook_url=concert_lark_webhook_url,
+            concert_lark_webhook_secret=concert_lark_webhook_secret,
         )
 
 
-def fetch_unpushed_data(
+def fetch_unpushed_merchants(
     conn: Connection,
     channel: str = "feishu",
     limit: int = 30,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """查询未推送的商户与演唱会，并附带关联信息（分类、标签、演出场次）。"""
-    # 1. 查询未推送商户
+) -> list[dict[str, Any]]:
+    """查询未推送的商户，并附带分类与标签信息。"""
     raw_merchants = push_records.find_unpushed_entities(
         conn,
         entity_type=push_records.ENTITY_TYPE_MERCHANT,
@@ -157,6 +169,16 @@ def fetch_unpushed_data(
                 "tags": tags_map.get(mid, []),
                 "updated_at": m.get("updated_at"),
             })
+    return enriched_merchants
+
+
+def fetch_unpushed_data(
+    conn: Connection,
+    channel: str = "feishu",
+    limit: int = 30,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """查询未推送的商户与演唱会，并附带关联信息（分类、标签、演出场次）。"""
+    enriched_merchants = fetch_unpushed_merchants(conn, channel=channel, limit=limit)
 
     # 2. 查询未推送演唱会
     raw_concerts = push_records.find_unpushed_entities(
@@ -337,10 +359,43 @@ def generate_push_report(
     )
 
 
+def generate_concert_intro(
+    config: PushAgentConfig,
+    mode: str,
+    summary_payload: dict[str, Any],
+) -> str:
+    """为演唱会卡片生成 1~2 句简短导语；失败时返回空串以静默回退确定性导语。"""
+    if not config.api_key:
+        return ""
+    mode_desc = "每周 30 天港新演出日历" if mode == "weekly" else "今日演唱会关键节点快讯"
+    system_prompt = (
+        f"你是一位干练、亲切的港新演出情报官，请为「{mode_desc}」写 1~2 句开场导语。\n"
+        "要求：\n"
+        "1. 严格不超过 90 个汉字，纯自然文本，不要使用标题、列表或链接；\n"
+        "2. 只依据提供的 JSON 摘要说话，严禁编造日期、艺人或票态；\n"
+        "3. 不要复述完整清单，只点出最值得关注的看点。"
+    )
+    user_prompt = json.dumps(summary_payload, ensure_ascii=False, default=str)
+    try:
+        text = call_llm(
+            config,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            temperature=0.6,
+        )
+        return " ".join(text.splitlines()).strip()
+    except Exception as exc:
+        print(f"[PUSH WARN] 演唱会导语生成失败，已回退默认导语: {exc}", file=sys.stderr)
+        return ""
+
+
 def build_lark_card(
     content_markdown: str,
     title: str = "📢 本地生活与演出情报速递",
     item_stats: str = "",
+    template: str = "blue",
 ) -> dict[str, Any]:
     """构造飞书 / Lark 交互式消息卡片。"""
     elements: list[dict[str, Any]] = [
@@ -372,7 +427,7 @@ def build_lark_card(
                     "tag": "plain_text",
                     "content": title,
                 },
-                "template": "blue",
+                "template": template,
             },
             "elements": elements,
         },
@@ -419,58 +474,40 @@ def send_to_lark(
     return res_data
 
 
-def run_push_pipeline(
+def _run_merchant_push(
     conn: Connection,
     config: PushAgentConfig,
-    dry_run: bool = False,
-    limit: int | None = None,
+    *,
+    dry_run: bool,
+    actual_limit: int,
 ) -> dict[str, Any]:
-    """执行推送全流程：查询待推送 -> Agent 总结 -> Lark 投递 -> 记录状态。"""
-    actual_limit = limit or config.max_items
-    merchants, concerts = fetch_unpushed_data(conn, channel=config.channel, limit=actual_limit)
+    merchants = fetch_unpushed_merchants(conn, channel=config.channel, limit=actual_limit)
+    if not merchants:
+        print("[PUSH] 暂无未推送的新商户。")
+        return {"status": "empty", "count": 0, "report": "", "sent": False}
 
-    total_items = len(merchants) + len(concerts)
-    if total_items == 0:
-        print("[PUSH] 暂无未推送的新数据。")
-        return {"status": "empty", "merchants": 0, "concerts": 0}
-
-    print(f"[PUSH] 发现待推送数据: 商户 {len(merchants)} 家, 演唱会 {len(concerts)} 场。正在调用 Agent 总结...")
-    report_markdown = generate_push_report(config, merchants, concerts)
-
-    concert_groups = _group_concerts_by_region(concerts)
-    region_stats = "，".join(
-        f"{region} {len(concert_groups[region])} 场"
-        for region in ("香港", "新加坡", "其他演出")
-        if concert_groups[region]
+    print(f"[PUSH] 发现待推送商户: {len(merchants)} 家。正在调用 Agent 总结...")
+    report_markdown = generate_push_report(config, merchants, [])
+    card = build_lark_card(
+        report_markdown,
+        title="🍽️ 本地生活商户情报速递",
+        item_stats=f"本次上新: 商户 {len(merchants)} 家",
+        template="blue",
     )
-    concert_stats = f"演唱会 {len(concerts)} 场"
-    if region_stats:
-        concert_stats += f"（{region_stats}）"
-    item_stats = f"本次上新: 商户 {len(merchants)} 家, {concert_stats}"
-    card = build_lark_card(report_markdown, item_stats=item_stats)
 
     if dry_run:
-        print("\n================ [DRY RUN 预览] ================")
+        print("\n================ [DRY RUN 商户卡片预览] ================")
         print(report_markdown)
-        print("================================================\n")
-        print("[PUSH] dry-run 模式已开启，跳过真实飞书发送与数据库记录写入。")
-        return {
-            "status": "dry_run",
-            "merchants": len(merchants),
-            "concerts": len(concerts),
-            "report": report_markdown,
-        }
+        print("========================================================\n")
+        return {"status": "dry_run", "count": len(merchants), "report": report_markdown, "sent": False}
 
-    # 真实推送模式
     if not config.lark_webhook_url:
-        raise RuntimeError("未在 .env 中配置 LARK_WEBHOOK_URL，无法发送推送。")
+        raise RuntimeError("未在 .env 中配置 LARK_WEBHOOK_URL，无法发送商户推送。")
 
-    print(f"[PUSH] 正在向飞书 Webhook 投递卡片...")
+    print("[PUSH] 正在向飞书 Webhook 投递商户卡片...")
     try:
         send_to_lark(config.lark_webhook_url, card, secret=config.lark_webhook_secret)
-        print("[PUSH] 飞书卡片投递成功！正在更新推送状态...")
-
-        # 标记商户推送成功
+        print("[PUSH] 商户卡片投递成功！正在更新推送状态...")
         for m in merchants:
             push_records.mark_push_success(
                 conn,
@@ -481,28 +518,12 @@ def run_push_pipeline(
                 payload_snapshot={"name": m.get("name")},
                 commit=False,
             )
-
-        # 标记演唱会推送成功
-        for c in concerts:
-            push_records.mark_push_success(
-                conn,
-                entity_type=push_records.ENTITY_TYPE_CONCERT,
-                entity_id=c["concert_id"],
-                channel=config.channel,
-                entity_updated_at=c.get("updated_at"),
-                content_hash=c.get("source_hash") or "",
-                payload_snapshot={"title": c.get("title")},
-                commit=False,
-            )
-
         conn.commit()
-        print(f"[PUSH] 成功完成 {total_items} 条实体推送记录登记。")
-        return {"status": "success", "merchants": len(merchants), "concerts": len(concerts)}
-
+        print(f"[PUSH] 成功完成 {len(merchants)} 条商户推送记录登记。")
+        return {"status": "success", "count": len(merchants), "report": report_markdown, "sent": True}
     except Exception as exc:
-        print(f"[PUSH ERROR] 推送失败: {exc}", file=sys.stderr)
+        print(f"[PUSH ERROR] 商户推送失败: {exc}", file=sys.stderr)
         err_msg = str(exc)
-        # 记录失败
         for m in merchants:
             push_records.mark_push_failed(
                 conn,
@@ -512,25 +533,290 @@ def run_push_pipeline(
                 channel=config.channel,
                 commit=False,
             )
-        for c in concerts:
-            push_records.mark_push_failed(
-                conn,
-                entity_type=push_records.ENTITY_TYPE_CONCERT,
-                entity_id=c["concert_id"],
-                error_message=err_msg,
-                channel=config.channel,
-                commit=False,
-            )
         conn.commit()
         raise
 
 
+def _run_concert_daily_push(
+    conn: Connection,
+    config: PushAgentConfig,
+    *,
+    dry_run: bool,
+    actual_limit: int,
+    no_llm: bool,
+    now: datetime | None,
+) -> dict[str, Any]:
+    bundle = concert_push.collect_daily_concert_alerts(
+        conn,
+        channel=config.channel,
+        limit=actual_limit,
+        now=now,
+    )
+    breakdown = {
+        "new": len(bundle["new"]),
+        "onsale_soon": len(bundle["onsale_soon"]),
+        "remind_14d": len(bundle["remind_14d"]),
+        "cancelled": len(bundle["cancelled"]),
+        "extra_show": len(bundle["extra_show"]),
+        "back_on_sale": len(bundle["back_on_sale"]),
+    }
+
+    if bundle["total_alerts"] == 0:
+        if not dry_run and bundle["baseline_updates"]:
+            seeded = concert_push.sync_concert_baselines(
+                conn,
+                bundle["baseline_updates"],
+                channel=config.channel,
+            )
+            print(f"[PUSH] 暂无待推送演唱会动态；已静默同步 {seeded} 条基线快照。")
+        else:
+            print("[PUSH] 暂无待推送演唱会动态。")
+        return {"status": "empty", "count": 0, "breakdown": breakdown, "report": "", "sent": False}
+
+    summary_payload = {
+        "counts": breakdown,
+        "highlights": {
+            "cancelled": [c["short_title"] for c in bundle["cancelled"][:3]],
+            "extra_show": [c["short_title"] for c in bundle["extra_show"][:3]],
+            "onsale_soon": [c["short_title"] for c in bundle["onsale_soon"][:3]],
+            "new": [c["short_title"] for c in bundle["new"][:3]],
+            "remind_14d": [c["short_title"] for c in bundle["remind_14d"][:3]],
+        },
+    }
+    intro = "" if no_llm else generate_concert_intro(config, "daily", summary_payload)
+    report_markdown = concert_push.render_daily_concert_markdown(bundle, intro=intro)
+    card = build_lark_card(
+        report_markdown,
+        title="🎤 港新演唱会动态速递",
+        item_stats=concert_push.format_daily_concert_stats(bundle),
+        template="purple",
+    )
+
+    if dry_run:
+        print("\n================ [DRY RUN 演唱会动态卡片预览] ================")
+        print(report_markdown)
+        print("==============================================================\n")
+        return {
+            "status": "dry_run",
+            "count": bundle["total_alerts"],
+            "breakdown": breakdown,
+            "report": report_markdown,
+            "sent": False,
+        }
+
+    webhook_url, webhook_secret = config.resolve_concert_webhook()
+    if not webhook_url:
+        raise RuntimeError("未在 .env 中配置 CONCERT_LARK_WEBHOOK_URL 或 LARK_WEBHOOK_URL，无法发送演唱会推送。")
+
+    print(f"[PUSH] 发现待推送演唱会动态 {bundle['total_alerts']} 条，正在投递卡片...")
+    try:
+        send_to_lark(webhook_url, card, secret=webhook_secret)
+        print("[PUSH] 演唱会动态卡片投递成功！正在更新推送状态...")
+        concert_push.record_daily_concert_push_success(conn, bundle, channel=config.channel)
+        print(f"[PUSH] 成功完成 {bundle['total_alerts']} 条演唱会动态记录登记。")
+        return {
+            "status": "success",
+            "count": bundle["total_alerts"],
+            "breakdown": breakdown,
+            "report": report_markdown,
+            "sent": True,
+        }
+    except Exception as exc:
+        print(f"[PUSH ERROR] 演唱会动态推送失败: {exc}", file=sys.stderr)
+        concert_push.record_daily_concert_push_failed(conn, bundle, str(exc), channel=config.channel)
+        raise
+
+
+def _run_concert_weekly_push(
+    conn: Connection,
+    config: PushAgentConfig,
+    *,
+    dry_run: bool,
+    force: bool,
+    no_llm: bool,
+    now: datetime | None,
+) -> dict[str, Any]:
+    digest = concert_push.collect_weekly_concert_digest(
+        conn,
+        channel=config.channel,
+        force=force,
+        now=now,
+    )
+    if digest["already_pushed"] and not force:
+        print(f"[PUSH] 本周演出日历 ({digest['digest_id']}) 已推送过，跳过（如需重推请加 --force）。")
+        return {
+            "status": "skipped",
+            "count": 0,
+            "digest_id": digest["digest_id"],
+            "report": "",
+            "sent": False,
+        }
+
+    if digest["total_30d"] == 0 and not digest["upcoming_sales"] and digest["beyond_30d_count"] == 0:
+        print("[PUSH] 暂无未开始演唱会可生成周报。")
+        return {
+            "status": "empty",
+            "count": 0,
+            "digest_id": digest["digest_id"],
+            "report": "",
+            "sent": False,
+        }
+
+    summary_payload = {
+        "window": f"{digest['window_start']} – {digest['window_end']}",
+        "total_30d": digest["total_30d"],
+        "available_30d": digest["available_30d"],
+        "upcoming_sales_count": len(digest["upcoming_sales"]),
+        "upcoming_sales_titles": [c["short_title"] for c in digest["upcoming_sales"][:3]],
+        "by_region": {region: len(items) for region, items in digest["groups"].items() if items},
+        "beyond_30d_count": digest["beyond_30d_count"],
+    }
+    intro = "" if no_llm else generate_concert_intro(config, "weekly", summary_payload)
+    report_markdown = concert_push.render_weekly_concert_markdown(digest, intro=intro)
+    title = f"📅 港新演出日历（{digest['window_start']} – {digest['window_end']}）"
+    item_stats = f"未来30天: {digest['total_30d']} 场（可购 {digest['available_30d']} 场）| 周期 {digest['digest_id']}"
+    card = build_lark_card(report_markdown, title=title, item_stats=item_stats, template="turquoise")
+
+    if dry_run:
+        print("\n================ [DRY RUN 演唱会周报卡片预览] ================")
+        print(report_markdown)
+        print("==============================================================\n")
+        return {
+            "status": "dry_run",
+            "count": digest["total_30d"],
+            "digest_id": digest["digest_id"],
+            "report": report_markdown,
+            "sent": False,
+        }
+
+    webhook_url, webhook_secret = config.resolve_concert_webhook()
+    if not webhook_url:
+        raise RuntimeError("未在 .env 中配置 CONCERT_LARK_WEBHOOK_URL 或 LARK_WEBHOOK_URL，无法发送演唱会周报。")
+
+    print(f"[PUSH] 正在向飞书 Webhook 投递演出日历周报 ({digest['digest_id']})...")
+    try:
+        send_to_lark(webhook_url, card, secret=webhook_secret)
+        push_records.mark_push_success(
+            conn,
+            entity_type=push_records.ENTITY_TYPE_CONCERT_WEEKLY_DIGEST,
+            entity_id=digest["digest_id"],
+            channel=config.channel,
+            payload_snapshot={
+                "window_start": digest["window_start"],
+                "window_end": digest["window_end"],
+                "total_30d": digest["total_30d"],
+                "upcoming_sales": len(digest["upcoming_sales"]),
+            },
+            commit=True,
+        )
+        print(f"[PUSH] 演出日历周报 ({digest['digest_id']}) 投递成功！")
+        return {
+            "status": "success",
+            "count": digest["total_30d"],
+            "digest_id": digest["digest_id"],
+            "report": report_markdown,
+            "sent": True,
+        }
+    except Exception as exc:
+        print(f"[PUSH ERROR] 演出日历周报推送失败: {exc}", file=sys.stderr)
+        push_records.mark_push_failed(
+            conn,
+            entity_type=push_records.ENTITY_TYPE_CONCERT_WEEKLY_DIGEST,
+            entity_id=digest["digest_id"],
+            error_message=str(exc),
+            channel=config.channel,
+            commit=True,
+        )
+        raise
+
+
+def run_push_pipeline(
+    conn: Connection,
+    config: PushAgentConfig,
+    dry_run: bool = False,
+    limit: int | None = None,
+    scope: str = "all",
+    concert_mode: str = "daily",
+    force: bool = False,
+    no_llm: bool = False,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """执行分卡推送流程：商户卡片与演唱会卡片独立渲染、独立投递、独立提交事务。"""
+    if scope not in ("all", "merchants", "concerts"):
+        raise ValueError(f"不支持的 scope: {scope}")
+    if concert_mode not in ("daily", "weekly"):
+        raise ValueError(f"不支持的 concert_mode: {concert_mode}")
+
+    actual_limit = limit or config.max_items
+    merchant_res: dict[str, Any] | None = None
+    concert_res: dict[str, Any] | None = None
+
+    if scope in ("all", "merchants"):
+        merchant_res = _run_merchant_push(conn, config, dry_run=dry_run, actual_limit=actual_limit)
+
+    if scope in ("all", "concerts"):
+        if concert_mode == "weekly":
+            concert_res = _run_concert_weekly_push(
+                conn,
+                config,
+                dry_run=dry_run,
+                force=force,
+                no_llm=no_llm,
+                now=now,
+            )
+        else:
+            concert_res = _run_concert_daily_push(
+                conn,
+                config,
+                dry_run=dry_run,
+                actual_limit=actual_limit,
+                no_llm=no_llm,
+                now=now,
+            )
+
+    merchants_count = merchant_res["count"] if merchant_res else 0
+    concerts_count = concert_res["count"] if concert_res else 0
+    cards_sent = int(bool(merchant_res and merchant_res["sent"])) + int(bool(concert_res and concert_res["sent"]))
+
+    reports = [
+        res["report"]
+        for res in (merchant_res, concert_res)
+        if res and res.get("report")
+    ]
+    statuses = [res["status"] for res in (merchant_res, concert_res) if res]
+    if dry_run and ("dry_run" in statuses):
+        overall_status = "dry_run"
+    elif "success" in statuses:
+        overall_status = "success"
+    elif statuses and all(s == "skipped" for s in statuses):
+        overall_status = "skipped"
+    else:
+        overall_status = "empty"
+
+    if dry_run and reports:
+        print("[PUSH] dry-run 模式已开启，跳过真实飞书发送与数据库记录写入。")
+
+    result: dict[str, Any] = {
+        "status": overall_status,
+        "merchants": merchants_count,
+        "concerts": concerts_count,
+        "cards_sent": cards_sent,
+    }
+    if concert_res and "breakdown" in concert_res:
+        result["concert_breakdown"] = concert_res["breakdown"]
+    if concert_res and "digest_id" in concert_res:
+        result["digest_id"] = concert_res["digest_id"]
+    if dry_run:
+        result["report"] = "\n\n---\n\n".join(reports)
+    return result
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="数据推送 Agent（飞书/Lark 简报汇报）")
+    parser = argparse.ArgumentParser(description="数据推送 Agent（飞书/Lark 商户与演唱会分卡简报）")
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="演练模式：调用 Agent 生成简报并打印，不发送 Webhook 也不写入 push_records",
+        help="演练模式：生成卡片内容并打印，不发送 Webhook 也不写入 push_records",
     )
     parser.add_argument(
         "--channel",
@@ -542,7 +828,29 @@ def main() -> int:
         "--limit",
         type=int,
         default=None,
-        help="限制每种实体查询的最大条数",
+        help="限制每种实体/分桶查询的最大条数",
+    )
+    parser.add_argument(
+        "--scope",
+        choices=("all", "merchants", "concerts"),
+        default="all",
+        help="推送范围：all（商户+演唱会分卡，默认）、merchants（仅商户）、concerts（仅演唱会）",
+    )
+    parser.add_argument(
+        "--concert-mode",
+        choices=("daily", "weekly"),
+        default="daily",
+        help="演唱会推送模式：daily（日常4类关键节点，默认）、weekly（每周30天演出日历）",
+    )
+    parser.add_argument(
+        "--no-llm",
+        action="store_true",
+        help="演唱会卡片跳过 AI 导语生成，仅使用确定性模板（商户卡片不受影响）",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="忽略周报当周去重限制，强制重新推送本周演出日历",
     )
     args = parser.parse_args()
 
@@ -560,11 +868,22 @@ def main() -> int:
             lark_webhook_secret=config.lark_webhook_secret,
             channel=args.channel,
             max_items=config.max_items,
+            concert_lark_webhook_url=config.concert_lark_webhook_url,
+            concert_lark_webhook_secret=config.concert_lark_webhook_secret,
         )
 
     conn = connect(initialize=True)
     try:
-        run_push_pipeline(conn, config, dry_run=args.dry_run, limit=args.limit)
+        run_push_pipeline(
+            conn,
+            config,
+            dry_run=args.dry_run,
+            limit=args.limit,
+            scope=args.scope,
+            concert_mode=args.concert_mode,
+            force=args.force,
+            no_llm=args.no_llm,
+        )
         return 0
     finally:
         conn.close()

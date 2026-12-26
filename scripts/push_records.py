@@ -20,6 +20,14 @@ ENTITY_TYPE_CONCERT = "ticketmaster_concert"
 ENTITY_TYPE_OCCURRENCE = "ticketmaster_occurrence"
 ENTITY_TYPE_NOTE = "xhs_note"
 
+# 演唱会生命周期推送实体类型（复用 push_records，无需改表结构）
+ENTITY_TYPE_CONCERT_ONSALE = "concert_onsale_soon"
+ENTITY_TYPE_CONCERT_REMIND_14D = "concert_remind_14d"
+ENTITY_TYPE_CONCERT_CANCELLED = "concert_cancelled"
+ENTITY_TYPE_CONCERT_EXTRA_SHOW = "concert_extra_show"
+ENTITY_TYPE_CONCERT_BACK_ON_SALE = "concert_back_on_sale"
+ENTITY_TYPE_CONCERT_WEEKLY_DIGEST = "concert_weekly_digest"
+
 STATUS_PENDING = "pending"
 STATUS_SUCCESS = "success"
 STATUS_FAILED = "failed"
@@ -42,6 +50,51 @@ def get_push_record(
     )
     row = cur.fetchone()
     return dict(row) if row else None
+
+
+def get_push_records_by_type(
+    conn,
+    entity_type: str,
+    channel: str = DEFAULT_CHANNEL,
+    entity_ids: list[str] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """批量获取指定实体类型与渠道的推送记录，返回 {entity_id: record_dict}。"""
+    if entity_ids is not None:
+        if not entity_ids:
+            return {}
+        cur = conn.execute(
+            """SELECT * FROM push_records
+               WHERE entity_type = %s AND channel = %s AND entity_id = ANY(%s)""",
+            (entity_type, channel, [str(eid) for eid in entity_ids]),
+        )
+    else:
+        cur = conn.execute(
+            """SELECT * FROM push_records
+               WHERE entity_type = %s AND channel = %s""",
+            (entity_type, channel),
+        )
+    return {row["entity_id"]: dict(row) for row in cur.fetchall()}
+
+
+def update_payload_snapshot(
+    conn,
+    entity_type: str,
+    entity_id: str,
+    payload_snapshot: dict[str, Any],
+    channel: str = DEFAULT_CHANNEL,
+    commit: bool = True,
+) -> None:
+    """仅更新已有推送记录的 payload_snapshot，不改动 push_status 与 last_pushed_at。"""
+    payload_json = Json(payload_snapshot or {})
+    conn.execute(
+        """UPDATE push_records
+           SET payload_snapshot = %s,
+               updated_at = CURRENT_TIMESTAMP
+           WHERE entity_type = %s AND entity_id = %s AND channel = %s""",
+        (payload_json, entity_type, str(entity_id), channel),
+    )
+    if commit:
+        conn.commit()
 
 
 def is_pushed(

@@ -162,21 +162,31 @@ def verify_candidate_evidence(note_content: str, candidate: dict) -> bool:
 
 ---
 
-## 7. 飞书增量推送代理 (Push Agent) 设计
+## 7. 飞书分卡推送代理 (Push Agent) 设计
 
-### 7.1 多态增量探测
-`push_records` 表通过 `(entity_type, entity_id, channel)` 联合唯一键管理跨实体的推送生命周期：
-```sql
-SELECT m.merchant_id FROM merchants m
-LEFT JOIN push_records pr 
-  ON pr.entity_type = 'merchant' AND pr.entity_id = m.merchant_id AND pr.channel = 'feishu'
-WHERE pr.record_id IS NULL OR m.updated_at > pr.entity_updated_at
-LIMIT 30;
-```
+### 7.1 商户与演唱会解耦（独立卡片）
+`scripts/push_agent.py` 支持 `--scope all|merchants|concerts` 与 `--concert-mode daily|weekly`，商户与演唱会拆分为两张独立飞书交互式卡片（可选通过 `CONCERT_LARK_WEBHOOK_URL` / `CONCERT_LARK_WEBHOOK_SECRET` 投递到独立群，留空时复用 `LARK_WEBHOOK_URL` / `LARK_WEBHOOK_SECRET`；配置独立地址时不继承商户签名密钥）。两者各自投递并独立提交事务，避免单侧故障回滚另一侧的推送记录。
 
-### 7.2 智能简报与富文本卡片
-- **LLM 语义加工**：收集待推送商户的分类、人均价格、特色标签及原文真实评价，提示词约束模型用生动、亲切的情报助手口吻生成精炼要点。
-- **飞书卡片组装**：通过 Webhook 发送包含颜色主题、多栏排版、直达链接与 Markdown 格式的交互式卡片，推送成功后以数据库事务原子更新 `push_records` 的推送状态与内容摘要快照。
+### 7.2 零改表多态生命周期追踪 (`push_records`)
+`push_records` 表通过 `(entity_type, entity_id, channel)` 联合唯一键支持商户与演唱会全生命周期去重，无需 DDL 变更：
+- 商户：`merchant`（未推送增量，LLM 生成口语化推荐卡片）
+- 新官宣：`ticketmaster_concert`（沿用旧值，100% 兼容历史记录；`payload_snapshot` 保存结构化基线 `occurrence_ids` / `ticket_state` / `cancelled`）
+- 即将开票：`concert_onsale_soon`（`entity_id = "{concert_id}:{开票日期}"`）
+- 两周内开唱提醒：`concert_remind_14d`（`entity_id = concert_id`）
+- 关键异动：`concert_cancelled` / `concert_extra_show` / `concert_back_on_sale`
+- 每周演出日历：`concert_weekly_digest`（`entity_id = "YYYY-Www"`，按 `Asia/Shanghai` ISO 周去重）
+
+### 7.3 演唱会双轨策略（`scripts/concert_push.py`）
+1. **日常事件快讯（`--concert-mode daily`）**：仅推送命中 4 类关键行动节点的演出，无事件则静默不打扰（**不设 T-3d 提醒**）：
+   - **新官宣上架**：未推送且未取消的演出（自动忽略已结束与已取消活动）。
+   - **即将开票提醒**：从 Ticketmaster `data_layer.games[].presales` / `onSale` 及 HKT 倒计时/售票字段解析开票时间，命中 `0 < delta <= 48h` 时触发（与同日新官宣去重）。
+   - **开演前 14 天提醒**：距首场进入 `(7d, 14d]` 窗口、仍有可购票且距上次官宣推送 `>= 5d` 时触发。
+   - **关键异动预警**：仅对已推送演出生效——取消（含 `[CANCELLED]` 标题标记且仍有未来场次）、加场（对比快照 `occurrence_ids`，冷启动兼容旧记录）、回流可购（`sold_out`/`upcoming_sale -> available`）。不依赖易随倒计时抖动的 `source_hash`。
+2. **每周 30 天演出日历（`--concert-mode weekly`，每周五发送）**：
+   - 展示未来 30 天内未取消演出，按「香港 / 澳门」「新加坡」「其他演出」分组升序排列，保留暂售罄演出并标为 `⚪暂售罄`。
+   - 单列未来 14 天内即将开票的演出（包含 30 天后的远期演出）。
+   - 30 天外演出折叠为底部统计行与示例名单。
+   - 采用**确定性 Markdown 模板渲染清单**（零幻觉、日期与链接 100% 准确）+ 可选顶部 1~2 句 AI 导语（`--no-llm` 可跳过，失败时静默回退默认导语）。
 
 ---
 

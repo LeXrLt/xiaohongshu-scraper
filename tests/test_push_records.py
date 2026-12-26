@@ -235,3 +235,56 @@ def test_schema_reinit_preserves_records(db_conn):
     assert rec is not None
     assert rec["push_status"] == push_records.STATUS_SUCCESS
     assert rec["payload_snapshot"] == {"hello": "world"}
+
+
+def test_get_push_records_by_type(db_conn):
+    """测试按实体类型批量查询推送记录、ID 过滤、空列表及渠道隔离。"""
+    init_schema(db_conn)
+    push_records.mark_push_success(db_conn, push_records.ENTITY_TYPE_CONCERT, "c-1", channel="feishu")
+    push_records.mark_push_success(db_conn, push_records.ENTITY_TYPE_CONCERT, "c-2", channel="feishu")
+    push_records.mark_push_success(db_conn, push_records.ENTITY_TYPE_CONCERT, "c-3", channel="wechat")
+
+    all_feishu = push_records.get_push_records_by_type(
+        db_conn, push_records.ENTITY_TYPE_CONCERT, channel="feishu"
+    )
+    assert set(all_feishu.keys()) == {"c-1", "c-2"}
+
+    filtered = push_records.get_push_records_by_type(
+        db_conn, push_records.ENTITY_TYPE_CONCERT, channel="feishu", entity_ids=["c-2", "c-3"]
+    )
+    assert set(filtered.keys()) == {"c-2"}
+
+    empty = push_records.get_push_records_by_type(
+        db_conn, push_records.ENTITY_TYPE_CONCERT, channel="feishu", entity_ids=[]
+    )
+    assert empty == {}
+
+
+def test_update_payload_snapshot_preserves_status_and_timestamp(db_conn):
+    """测试仅更新 payload_snapshot 时保留 push_status 与 last_pushed_at。"""
+    init_schema(db_conn)
+    push_records.mark_push_success(
+        db_conn,
+        push_records.ENTITY_TYPE_CONCERT,
+        "c-snap",
+        channel="feishu",
+        payload_snapshot={"title": "旧标题"},
+    )
+    before = push_records.get_push_record(db_conn, push_records.ENTITY_TYPE_CONCERT, "c-snap", channel="feishu")
+
+    push_records.update_payload_snapshot(
+        db_conn,
+        push_records.ENTITY_TYPE_CONCERT,
+        "c-snap",
+        payload_snapshot={"title": "新标题", "occurrence_ids": ["o-1"], "ticket_state": "available"},
+        channel="feishu",
+    )
+    after = push_records.get_push_record(db_conn, push_records.ENTITY_TYPE_CONCERT, "c-snap", channel="feishu")
+
+    assert after["push_status"] == push_records.STATUS_SUCCESS
+    assert after["last_pushed_at"] == before["last_pushed_at"]
+    assert after["payload_snapshot"] == {
+        "title": "新标题",
+        "occurrence_ids": ["o-1"],
+        "ticket_state": "available",
+    }

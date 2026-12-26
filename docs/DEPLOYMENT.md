@@ -76,6 +76,9 @@ MERCHANT_AGENT_MAX_NOTES=100
 # ==========================================
 LARK_WEBHOOK_URL=https://open.feishu.cn/open-apis/bot/v2/hook/xxxxxx
 LARK_WEBHOOK_SECRET=your_lark_webhook_signature_secret
+# 可选：演唱会独立飞书卡片 Webhook（留空则复用上面商户 Webhook；独立地址不继承商户 secret）
+# CONCERT_LARK_WEBHOOK_URL=https://open.feishu.cn/open-apis/bot/v2/hook/yyyyyy
+# CONCERT_LARK_WEBHOOK_SECRET=your_concert_webhook_signature_secret
 PUSH_AGENT_CHANNEL=feishu
 PUSH_AGENT_MAX_ITEMS=30
 
@@ -256,8 +259,11 @@ codex mcp add merchants \
 # 每天凌晨 04:00：执行未处理笔记的商户抽取与晋级
 0 4 * * * cd /opt/xiaohongshu-scraper && .venv/bin/python scripts/merchant.py extract --limit 50 && .venv/bin/python scripts/merchant.py promote >> data/cron_merchant.log 2>&1
 
-# 每天早上 09:00：调用 Push Agent 向飞书群推送昨日情报早报
-0 9 * * * cd /opt/xiaohongshu-scraper && .venv/bin/python scripts/push_agent.py >> data/cron_push.log 2>&1
+# 每天 17:00：商户与演唱会分卡推送（演唱会按 4 类日常关键节点触发，无事件静默）
+0 17 * * * cd /opt/xiaohongshu-scraper && .venv/bin/python scripts/push_agent.py --limit 10 >> data/cron_push.log 2>&1
+
+# 每周五 17:05：推送未来 30 天港新演出日历周报（按 ISO 周自动去重）
+5 17 * * 5 cd /opt/xiaohongshu-scraper && .venv/bin/python scripts/push_agent.py --scope concerts --concert-mode weekly >> data/cron_push_weekly.log 2>&1
 ```
 
 ---
