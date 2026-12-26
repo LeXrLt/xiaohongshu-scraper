@@ -205,15 +205,19 @@ def is_concert_cancelled(
     concert: dict[str, Any],
     occurrences: list[dict[str, Any]] | None = None,
 ) -> bool:
-    """判断演出是否已取消（依据主表状态、标题标记或全部场次取消）。"""
+    """判断演出是否已取消（依据主表状态、标题标记或全部场次取消；排除被正式项目替代的旧 HKT 预热公告）。"""
     status = str(concert.get("status") or "").strip().lower()
+    concert_id = str(concert.get("concert_id") or "").strip()
     if status == "cancelled":
         return True
     title = str(concert.get("title") or "")
     if _CANCELLED_TITLE_RE.search(title):
         return True
+    # HKT 预热公告在正式项目上线后会被 reconcile_superseded_news_concerts 标记为 ended + 场次 cancelled，不属于真实取消。
+    if concert_id.startswith("hkt:news:") and status == "ended":
+        return False
     occs = occurrences or []
-    if occs and all(str(o.get("status") or "").strip().lower() == "cancelled" for o in occs):
+    if status != "ended" and occs and all(str(o.get("status") or "").strip().lower() == "cancelled" for o in occs):
         return True
     return False
 

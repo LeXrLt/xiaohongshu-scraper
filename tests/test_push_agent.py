@@ -308,6 +308,11 @@ def test_is_concert_cancelled():
         {"title": "Jay Chou Carnival II", "status": "active"},
         [{"status": "upcoming"}],
     )
+    # 被正式项目替代的 HKT 预热公告（status='ended' + 场次 'cancelled'）不应误判为真实取消
+    assert not concert_push.is_concert_cancelled(
+        {"concert_id": "hkt:news:68", "title": "EVAN FAN LIVE 'EVERLASTING' IN HONG KONG", "status": "ended"},
+        [{"status": "cancelled"}],
+    )
 
 
 def test_extract_sale_windows_and_classify_ticket_state():
@@ -442,6 +447,11 @@ def test_daily_concert_four_triggers_and_idempotency(db_conn):
     _insert_tm_concert(db_conn, "c-past-cancel", "[CANCELLED] Past Cancelled")
     _insert_occurrence(db_conn, table="ticketmaster_concert_occurrences", occurrence_id="o-pc", concert_id="c-past-cancel", start_at=now - timedelta(days=5), ticket_status="unavailable", status="started")
     push_records.mark_push_success(db_conn, push_records.ENTITY_TYPE_CONCERT, "c-past-cancel", channel="feishu", payload_snapshot={"title": "Past Cancelled"})
+
+    # HKT 预热公告被正式项目替代（ended + occ cancelled）-> 不得触发 cancelled 异动
+    _insert_hkt_concert(db_conn, "hkt:news:68", "EVAN FAN LIVE 'EVERLASTING' IN HONG KONG", status="ended")
+    _insert_occurrence(db_conn, table="hkticketing_concert_occurrences", occurrence_id="o-news-68", concert_id="hkt:news:68", start_at=now + timedelta(days=56), ticket_status="coming_soon", status="cancelled")
+    push_records.mark_push_success(db_conn, push_records.ENTITY_TYPE_CONCERT, "hkt:news:68", channel="feishu", payload_snapshot={"title": "EVAN FAN LIVE 'EVERLASTING' IN HONG KONG"})
 
     # 4b. anomaly extra_show: 有基线快照且新增场次 -> 触发；旧版无快照且场次已入库 > 3d -> 冷启动不误报
     _insert_tm_concert(db_conn, "c-extra", "Extra Show Concert")
